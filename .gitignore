@@ -182,3 +182,12 @@ cython_debug/
 *.zip
 *.chat
 .kiro/debug/chats/1.chat
+
+# Fiddler session archives (may contain auth cookies, tokens, or PII)
+*.saz
+
+# Local MCP / IDE configs, run outputs, and private client analyses
+.mcp.json
+.vscode/
+results/
+ECAN_*.md

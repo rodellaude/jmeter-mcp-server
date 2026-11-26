@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional
 import asyncio
 import signal
 import subprocess
@@ -13,10 +13,19 @@ from dotenv import load_dotenv
 from analyzer.models import TimeSeriesMetrics, EndpointMetrics
 from analyzer.analyzer import TestResultsAnalyzer
 from analyzer.visualization.engine import VisualizationEngine
-from runs.util import (build_jmeter_command, kill_process_tree,
+from runs.util import (FORCE_KILL_SIGNAL, build_jmeter_command,
+                       kill_process_tree, subprocess_session_kwargs,
                        truncate_output)
 from runs.manager import get_run_manager
 from runs.live_metrics import read_live_metrics
+from saz import (
+    build_jmx_from_saz,
+    detect_correlations,
+    enhance_jmx_from_saz,
+    inspect_jmx_plan as _inspect_jmx_plan,
+    parse_saz,
+    summarize_saz,
+)
 
 # Configure logging (stderr only; stdout is reserved for the MCP stdio channel)
 logging.basicConfig(
@@ -62,7 +71,7 @@ def _kill_process_tree(proc) -> None:
     """Kill a subprocess and its whole process group (the jmeter launcher
     shell script only forwards signals inconsistently, so killing the
     wrapper alone leaves the Java child running)."""
-    kill_process_tree(proc.pid, signal.SIGKILL)
+    kill_process_tree(proc.pid, FORCE_KILL_SIGNAL)
 
 
 async def run_jmeter(test_file: str, non_gui: bool = True, properties: Optional[dict] = None, generate_report: bool = False, report_output_dir: Optional[str] = None, log_file: Optional[str] = None) -> str:
@@ -113,7 +122,7 @@ async def run_jmeter(test_file: str, non_gui: bool = True, properties: Optional[
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                start_new_session=True
+                **subprocess_session_kwargs()
             )
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
@@ -739,6 +748,262 @@ async def list_test_runs(limit: int = 20) -> str:
         return "\n".join(lines)
     except Exception as e:
         return f"Error: {str(e)}"
+
+
+@mcp.tool()
+async def inspect_saz_archive(
+    saz_file: str,
+    include_hosts: Optional[List[str]] = None,
+    exclude_static: bool = True,
+    grouping_mode: str = "tagged_only",
+    include_uncommented: bool = False,
+) -> str:
+    """Inspect a Fiddler .saz archive and preview hosts, status codes, and Transaction Controller groups from Comments.
+
+    Args:
+        saz_file: Path to the Fiddler .saz archive
+        include_hosts: Optional list of target hostnames to keep (default: None)
+        exclude_static: Exclude passive embedded static assets unless state-bearing or top-level (default: True)
+        grouping_mode: 'tagged_only' (highlight-all-and-comment, default), 'carry_forward', or 'single_transaction'
+        include_uncommented: Keep uncommented sessions under 'Ungrouped' when grouping_mode='tagged_only' (default: False)
+    """
+    try:
+        summary = summarize_saz(
+            saz_file,
+            include_hosts=include_hosts,
+            exclude_static=exclude_static,
+            grouping_mode=grouping_mode,
+            include_uncommented=include_uncommented,
+        )
+        lines = [
+            f"SAZ Summary: {summary.saz_path}",
+            f"- Raw sessions in archive: {summary.total_raw_sessions}",
+            f"- HTTPS CONNECT tunnels skipped: {summary.connect_tunnels_skipped}",
+            f"- Passive static assets skipped: {summary.static_assets_skipped} (kept state-bearing/top-level static: {summary.static_assets_kept})",
+            f"- Uncommented sessions skipped: {summary.uncommented_skipped}",
+            f"- Kept HTTP sessions: {summary.kept_sessions}",
+            f"- Hosts: {', '.join(f'{h} ({c})' for h, c in summary.hosts.items()) or 'None'}",
+            f"- Status codes: {', '.join(f'{k}: {v}' for k, v in summary.status_codes.items()) or 'None'}",
+            "",
+            f"Transaction Controller Groups ({len(summary.transactions)}):",
+        ]
+        for idx, grp in enumerate(summary.transactions, 1):
+            think = f", think_before={grp.think_time_before_ms}ms" if grp.think_time_before_ms else ""
+            lines.append(f"{idx}. {grp.name} ({len(grp.sessions)} requests{think})")
+            for s in grp.sessions[:8]:
+                note = f" [kept static: {s.kept_static_reason}]" if s.kept_static_reason else ""
+                lines.append(f"   - [#{s.session_id}] {s.method} {s.host}{s.path} -> {s.status_code}{note}")
+            if len(grp.sessions) > 8:
+                lines.append(f"   - ... ({len(grp.sessions) - 8} more requests)")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error inspecting SAZ archive: {str(e)}"
+
+
+@mcp.tool()
+async def find_saz_correlations(
+    saz_file: str,
+    include_hosts: Optional[List[str]] = None,
+    exclude_static: bool = True,
+) -> str:
+    """Scan a Fiddler .saz archive for dynamic values (CSRF tokens, auth tokens, IDs) that need correlation in JMeter.
+
+    Args:
+        saz_file: Path to the Fiddler .saz archive
+        include_hosts: Optional list of target hostnames to keep (default: None)
+        exclude_static: Exclude passive embedded static assets unless state-bearing (default: True)
+    """
+    try:
+        sessions, _ = parse_saz(saz_file, include_hosts=include_hosts, exclude_static=exclude_static)
+        candidates = detect_correlations(sessions)
+        if not candidates:
+            return f"No dynamic correlation candidates detected in {saz_file} (cookies are handled automatically by HTTP Cookie Manager)."
+
+        lines = [f"Detected {len(candidates)} dynamic correlation candidate(s) in {saz_file}:\n"]
+        for idx, c in enumerate(candidates, 1):
+            preview = c.raw_value if len(c.raw_value) <= 36 else f"{c.raw_value[:33]}..."
+            lines.append(
+                f"{idx}. ${{{c.variable_name}}} [{c.confidence.upper()}] "
+                f"(value preview: '{preview}')"
+            )
+            lines.append(f"   - Source: Session #{c.source_session_id} ({c.source_location}) {c.source_url}")
+            lines.append(f"   - Recommended Extractor: {c.extractor_type} -> {c.expression}")
+            lines.append(f"   - Reused in {len(c.target_usages)} downstream request location(s):")
+            for u in c.target_usages[:5]:
+                lines.append(
+                    f"     * Session #{u['session_id']} {u['method']} {u['url']} ({u['target_location']}: {u['target_field']})"
+                )
+            if len(c.target_usages) > 5:
+                lines.append(f"     * ... ({len(c.target_usages) - 5} more)")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error finding SAZ correlations: {str(e)}"
+
+
+@mcp.tool()
+async def convert_saz_to_jmx(
+    saz_file: str,
+    output_jmx: str,
+    test_plan_name: Optional[str] = None,
+    include_hosts: Optional[List[str]] = None,
+    exclude_static: bool = True,
+    grouping_mode: str = "tagged_only",
+    include_uncommented: bool = False,
+    auto_correlate: bool = True,
+    include_think_times: bool = True,
+    include_assertions: bool = True,
+) -> str:
+    """Create a JMeter .jmx test plan from a Fiddler .saz archive, grouping Comments into Transaction Controllers.
+
+    Args:
+        saz_file: Path to the Fiddler .saz archive
+        output_jmx: Output path for the generated .jmx file
+        test_plan_name: Optional Test Plan title (default: None)
+        include_hosts: Optional list of target hostnames to keep (default: None)
+        exclude_static: Exclude passive embedded static assets unless state-bearing or top-level (default: True)
+        grouping_mode: 'tagged_only' (default), 'carry_forward', or 'single_transaction'
+        include_uncommented: Keep uncommented sessions under 'Ungrouped' (default: False)
+        auto_correlate: Automatically inject extractors and ${corr_*} variables for detected tokens (default: True)
+        include_think_times: Add ConstantTimer inter-transaction think times from SAZ timestamps (default: True)
+        include_assertions: Add HTTP status ResponseAssertions on samplers (default: True)
+    """
+    try:
+        res = build_jmx_from_saz(
+            saz_path=saz_file,
+            output_jmx=output_jmx,
+            test_plan_name=test_plan_name,
+            include_hosts=include_hosts,
+            exclude_static=exclude_static,
+            grouping_mode=grouping_mode,
+            include_uncommented=include_uncommented,
+            auto_correlate=auto_correlate,
+            include_think_times=include_think_times,
+            include_assertions=include_assertions,
+        )
+        lines = [
+            f"Generated JMX test plan: {res['output_jmx']}",
+            f"- Primary host parameterized: {res['primary_protocol']}://{res['primary_host']} (${{host}})",
+            f"- Transaction Controllers: {len(res['transactions_created'])}",
+            f"- Total HTTP Samplers: {res['total_samplers']}",
+            f"- Auto-correlations applied: {len(res['correlations_applied'])}",
+            f"- Think-time timers added: {res['think_timers_added']}",
+            f"- Status assertions added: {res['assertions_added']}",
+            f"- Static assets skipped: {res['static_assets_skipped']} (kept required static: {res['static_assets_kept']})",
+        ]
+        if res["transactions_created"]:
+            lines.append("\nTransactions:")
+            for tx in res["transactions_created"]:
+                lines.append(f"- {tx['name']}: {tx['samplers']} sampler(s) (think_before={tx['think_time_before_ms']}ms)")
+        if res["correlations_applied"]:
+            lines.append("\nApplied Correlations:")
+            for c in res["correlations_applied"]:
+                lines.append(
+                    f"- ${{{c['variable']}}} ({c['extractor_type']}: {c['expression']}) "
+                    f"from session #{c['source_session']} -> {c['target_count']} target(s)"
+                )
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error converting SAZ to JMX: {str(e)}"
+
+
+@mcp.tool()
+async def inspect_jmx_plan(jmx_file: str) -> str:
+    """Inspect an existing JMeter .jmx test plan (variables, managers, Transaction Controllers, samplers, extractors).
+
+    Args:
+        jmx_file: Path to the .jmx file
+    """
+    try:
+        info = _inspect_jmx_plan(jmx_file)
+        lines = [
+            f"JMX Plan: {info['test_plan_name']} ({info['jmx_path']})",
+            f"- Variables: {info['variables'] or 'None'}",
+            f"- Config Managers: HTTP Defaults={info['has_http_defaults']}, "
+            f"CookieManager={info['has_cookie_manager']}, CacheManager={info['has_cache_manager']}",
+            f"- Thread Groups: {len(info['thread_groups'])}",
+            f"- Transaction Controllers: {len(info['transactions'])}",
+            f"- Total HTTP Samplers: {info['total_samplers']} (loose outside transactions: {len(info['loose_samplers'])})",
+        ]
+        for tx in info["transactions"]:
+            lines.append(
+                f"\nTransaction: {tx['name']} (parent={tx['parent_sample']}, includeTimers={tx['include_timers']}, "
+                f"samplers={len(tx['samplers'])})"
+            )
+            for s in tx["samplers"][:8]:
+                ext = f", extractors={s['extractors']}" if s["extractors"] else ""
+                lines.append(f"  - {s['method']} {s['domain']}{s['path']} (headers={s['headers_count']}{ext})")
+            if len(tx["samplers"]) > 8:
+                lines.append(f"  - ... ({len(tx['samplers']) - 8} more samplers)")
+        for s in info["loose_samplers"][:8]:
+            lines.append(f"  - [Loose] {s['method']} {s['domain']}{s['path']}")
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error inspecting JMX plan: {str(e)}"
+
+
+@mcp.tool()
+async def enhance_jmx_with_saz(
+    jmx_file: str,
+    saz_file: str,
+    output_jmx: Optional[str] = None,
+    include_hosts: Optional[List[str]] = None,
+    exclude_static: bool = True,
+    grouping_mode: str = "tagged_only",
+    inject_correlations: bool = True,
+    sync_headers_and_payloads: bool = True,
+    add_missing_transactions: bool = True,
+    ensure_cookie_and_cache_managers: bool = True,
+    add_think_times: bool = True,
+    add_status_assertions: bool = True,
+    parameterize_host: bool = True,
+) -> str:
+    """Enhance an existing JMeter .jmx script using a Fiddler .saz capture (correlations, headers/payloads, managers, timers, assertions).
+
+    Args:
+        jmx_file: Path to the existing .jmx file to enhance
+        saz_file: Path to the Fiddler .saz archive
+        output_jmx: Output path for enhanced .jmx (default: <jmx_stem>_enhanced.jmx)
+        include_hosts: Optional list of target hostnames to keep (default: None)
+        exclude_static: Exclude passive embedded static assets unless state-bearing (default: True)
+        grouping_mode: 'tagged_only' (default), 'carry_forward', or 'single_transaction'
+        inject_correlations: Inject extractors and parameterize dynamic tokens (default: True)
+        sync_headers_and_payloads: Refresh matching samplers' headers, query params, and POST bodies (default: True)
+        add_missing_transactions: Append newly commented SAZ Transaction Controllers missing from JMX (default: True)
+        ensure_cookie_and_cache_managers: Add HTTP Cookie Manager and HTTP Cache Manager if missing (default: True)
+        add_think_times: Add inter-transaction ConstantTimers from SAZ timestamps (default: True)
+        add_status_assertions: Add HTTP status ResponseAssertions where missing (default: True)
+        parameterize_host: Replace hardcoded primary hostname with ${__P(host,${host})} (default: True)
+    """
+    try:
+        res = enhance_jmx_from_saz(
+            jmx_path=jmx_file,
+            saz_path=saz_file,
+            output_jmx=output_jmx,
+            include_hosts=include_hosts,
+            exclude_static=exclude_static,
+            grouping_mode=grouping_mode,
+            inject_correlations=inject_correlations,
+            sync_headers_and_payloads=sync_headers_and_payloads,
+            add_missing_transactions=add_missing_transactions,
+            ensure_cookie_and_cache_managers=ensure_cookie_and_cache_managers,
+            add_think_times=add_think_times,
+            add_status_assertions=add_status_assertions,
+            parameterize_host=parameterize_host,
+        )
+        lines = [
+            f"Enhanced JMX written to: {res['output_jmx']}",
+            f"- Managers added: {', '.join(res['managers_added']) or 'None (already present)'}",
+            f"- Matching samplers synced (headers/params/body): {res['samplers_synced']}",
+            f"- Extractors injected: {', '.join(res['extractors_injected']) or 'None'}",
+            f"- Correlation replacements made: {res['correlations_parameterized']}",
+            f"- Hardcoded host parameterized count: {res['host_parameterized_count']}",
+            f"- Status assertions added: {res['assertions_added']}",
+            f"- Think-time timers added: {res['think_timers_added']}",
+            f"- New Transaction Controllers appended: {', '.join(res['transactions_appended']) or 'None'}",
+        ]
+        return "\n".join(lines)
+    except Exception as e:
+        return f"Error enhancing JMX with SAZ: {str(e)}"
 
 
 if __name__ == "__main__":

@@ -87,15 +87,15 @@ class TestRunJMeter(unittest.IsolatedAsyncioTestCase):
         mock_exec.return_value = proc
         mock_wait_for.side_effect = asyncio.TimeoutError
         with mock.patch.dict(os.environ, {'JMETER_TIMEOUT_SECONDS': '5'}), \
-             mock.patch('jmeter_server.os.killpg') as mock_killpg:
+             mock.patch('jmeter_server._kill_process_tree') as mock_kill_tree:
             result = await jmeter_server.run_jmeter(test_file, non_gui=True)
         self.assertIn("timed out after 5.0 seconds", result)
         _, kwargs = mock_exec.call_args
-        self.assertTrue(kwargs.get('start_new_session'))
         if os.name == 'posix':
-            mock_killpg.assert_called_once_with(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill.assert_called_once()
+            self.assertTrue(kwargs.get('start_new_session'))
+        elif os.name == 'nt':
+            self.assertIn('creationflags', kwargs)
+        mock_kill_tree.assert_called_once_with(proc)
         proc.wait.assert_awaited_once()
         os.unlink(test_file)
 
@@ -227,6 +227,11 @@ class TestOptionalToolArguments(unittest.TestCase):
             jmeter_server.execute_jmeter_test,
             jmeter_server.execute_jmeter_test_non_gui,
             jmeter_server.start_jmeter_test,
+            jmeter_server.inspect_saz_archive,
+            jmeter_server.find_saz_correlations,
+            jmeter_server.convert_saz_to_jmx,
+            jmeter_server.inspect_jmx_plan,
+            jmeter_server.enhance_jmx_with_saz,
         ]
         for func in tools:
             hints = typing.get_type_hints(func)

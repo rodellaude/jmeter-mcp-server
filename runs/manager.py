@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from runs.registry import RunRecord, RunRegistry
-from runs.util import (build_jmeter_command, generate_unique_id,
-                       kill_process_tree, truncate_output)
+from runs.util import (FORCE_KILL_SIGNAL, build_jmeter_command,
+                       generate_unique_id, is_pid_alive, kill_process_tree,
+                       subprocess_session_kwargs, truncate_output)
 
 logger = logging.getLogger(__name__)
 
@@ -46,16 +47,7 @@ def _free_udp_port() -> int:
     return 4445
 
 
-def _pid_alive(pid: Optional[int]) -> bool:
-    if not pid:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+_pid_alive = is_pid_alive
 
 
 class RunManager:
@@ -136,7 +128,7 @@ class RunManager:
                 *cmd,
                 stdout=stdout_f,
                 stderr=stderr_f,
-                start_new_session=True
+                **subprocess_session_kwargs()
             )
         finally:
             stdout_f.close()
@@ -201,7 +193,7 @@ class RunManager:
                     kill_process_tree(proc.pid, signal.SIGTERM)
                 if not await self._wait_for_exit(run_id, proc, 5.0):
                     if proc is not None and proc.returncode is None:
-                        kill_process_tree(proc.pid, signal.SIGKILL)
+                        kill_process_tree(proc.pid, FORCE_KILL_SIGNAL)
                     await self._wait_for_exit(run_id, proc, 5.0)
         else:
             try:
@@ -214,12 +206,12 @@ class RunManager:
                 logger.warning(f"Failed to send StopTestNow datagram for run {run_id}: {e}")
             if not await self._wait_for_exit(run_id, proc, 5.0):
                 if proc is not None and proc.returncode is None:
-                    kill_process_tree(proc.pid, signal.SIGKILL)
+                    kill_process_tree(proc.pid, FORCE_KILL_SIGNAL)
                 await self._wait_for_exit(run_id, proc, 5.0)
 
         # Fall back to direct liveness check if we have no local proc handle
         if proc is None and record.pid and _pid_alive(record.pid):
-            kill_process_tree(record.pid, signal.SIGKILL)
+            kill_process_tree(record.pid, FORCE_KILL_SIGNAL)
 
         record = self.registry.get(run_id)
         if record is not None and record.status in ("starting", "running"):

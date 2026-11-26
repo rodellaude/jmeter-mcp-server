@@ -9,6 +9,7 @@ from -Jexitcode=N (default 0).
 import asyncio
 import os
 import socket
+import sys
 import tempfile
 import time
 import unittest
@@ -16,33 +17,29 @@ from pathlib import Path
 from unittest import mock
 
 from runs.manager import RunManager
+from runs.util import kill_process_tree
 
-FAKE_JMETER = r"""#!/bin/sh
-echo "argv: $@"
-jtl=""; dur=30; code=0; prev=""
-for a in "$@"; do
-  case "$prev" in -l) jtl="$a";; esac
-  prev="$a"
-done
-for a in "$@"; do
-  case "$a" in
-    -Jduration=*) dur=${a#-Jduration=} ;;
-    -Jexitcode=*) code=${a#-Jexitcode=} ;;
-  esac
-done
-if [ -n "$jtl" ]; then
-  echo "timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect" > "$jtl"
-fi
-i=0
-while [ $i -lt $((dur * 5)) ]; do
-  if [ -n "$jtl" ]; then
-    ts=$(( $(date +%s) * 1000 + i ))
-    echo "$ts,123,EP,200,OK,T-1,text,true,,1000,500,2,2,http://x,123,0,10" >> "$jtl"
-  fi
-  sleep 0.2
-  i=$((i + 1))
-done
-exit $code
+FAKE_JMETER_PY = r"""import sys, time
+print("argv:", " ".join(sys.argv[1:]), flush=True)
+jtl = None; dur = 30; code = 0
+args = sys.argv[1:]
+for idx, a in enumerate(args):
+    if a == "-l" and idx + 1 < len(args):
+        jtl = args[idx + 1]
+    elif a.startswith("-Jduration="):
+        dur = int(a.split("=", 1)[1])
+    elif a.startswith("-Jexitcode="):
+        code = int(a.split("=", 1)[1])
+if jtl:
+    with open(jtl, "w", encoding="utf-8") as f:
+        f.write("timeStamp,elapsed,label,responseCode,responseMessage,threadName,dataType,success,failureMessage,bytes,sentBytes,grpThreads,allThreads,URL,Latency,IdleTime,Connect\n")
+for i in range(dur * 5):
+    if jtl:
+        ts = int(time.time() * 1000) + i
+        with open(jtl, "a", encoding="utf-8") as f:
+            f.write(f"{ts},123,EP,200,OK,T-1,text,true,,1000,500,2,2,http://x,123,0,10\n")
+    time.sleep(0.2)
+sys.exit(code)
 """
 
 
@@ -51,9 +48,15 @@ class RunManagerTestBase(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         d = Path(self.tmp.name)
-        self.fake = d / "jmeter"
-        self.fake.write_text(FAKE_JMETER)
-        os.chmod(self.fake, 0o755)
+        fake_py = d / "fake_jmeter.py"
+        fake_py.write_text(FAKE_JMETER_PY, encoding="utf-8")
+        if os.name == "nt":
+            self.fake = d / "jmeter.bat"
+            self.fake.write_text(f'@"{sys.executable}" "{fake_py}" %*\r\n', encoding="utf-8")
+        else:
+            self.fake = d / "jmeter"
+            self.fake.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8")
+            os.chmod(self.fake, 0o755)
         self.test_file = d / "test.jmx"
         self.test_file.write_text("<jmeterTestPlan/>")
         self.workdir = d / "work"
@@ -70,7 +73,7 @@ class RunManagerTestBase(unittest.IsolatedAsyncioTestCase):
         for run_id, proc in list(self.manager._procs.items()):
             if proc.returncode is None:
                 try:
-                    proc.kill()
+                    kill_process_tree(proc.pid)
                 except ProcessLookupError:
                     pass
         for task in self.manager._tasks.values():

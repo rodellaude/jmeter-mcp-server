@@ -14,6 +14,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
+from runs.util import is_pid_alive
+
 logger = logging.getLogger(__name__)
 
 # RunStatus values: "starting", "running", "completed", "failed",
@@ -100,16 +102,7 @@ class RunRegistry:
         changed = False
         for record in self._records.values():
             if record.status in ("starting", "running"):
-                alive = False
-                if record.pid:
-                    try:
-                        os.kill(record.pid, 0)
-                        alive = True
-                    except ProcessLookupError:
-                        alive = False
-                    except PermissionError:
-                        alive = True
-                if not alive:
+                if not is_pid_alive(record.pid):
                     record.status = "unknown"
                     record.error = "process not found after server restart"
                     record.end_time = datetime.now().isoformat()

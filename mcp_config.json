@@ -1,7 +1,7 @@
 {
     "mcpServers": {
       "jmeter": {
-        "command": "/path/to/uv",
+        "command": "uv",
         "args": [
           "--directory",
           "/path/to/jmeter-mcp-server",

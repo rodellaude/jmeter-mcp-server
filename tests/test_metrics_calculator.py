@@ -59,10 +59,10 @@ class TestMetricsCalculator(unittest.TestCase):
         self.assertAlmostEqual(metrics.min_response_time, 100)
         self.assertAlmostEqual(metrics.max_response_time, 280)
         
-        # Check percentiles
-        self.assertAlmostEqual(metrics.percentile_90, 260)
-        self.assertAlmostEqual(metrics.percentile_95, 270)
-        self.assertAlmostEqual(metrics.percentile_99, 278)
+        # Check percentiles (linear interpolation over 15 values: indices 0..14)
+        self.assertAlmostEqual(metrics.percentile_90, 252.0)
+        self.assertAlmostEqual(metrics.percentile_95, 266.0)
+        self.assertAlmostEqual(metrics.percentile_99, 277.2)
         
         # Check throughput and duration
         self.assertEqual(metrics.test_duration, 14)  # 14 seconds from first to last sample

@@ -52,10 +52,15 @@ pip install -r requirements.txt
 ```bash
 # JMeter Configuration
 JMETER_HOME=/path/to/apache-jmeter-5.6.3
-JMETER_BIN=${JMETER_HOME}/bin/jmeter
+JMETER_BIN=${JMETER_HOME}/bin/jmeter  # On Windows, jmeter.bat is auto-resolved if present
 
 # Optional: JMeter Java options
 JMETER_JAVA_OPTS="-Xms1g -Xmx2g"
+
+# Optional: Server & run management settings
+JMETER_TIMEOUT_SECONDS=3600
+JMETER_OUTPUT_MAX_LINES=200
+JMETER_MCP_WORKDIR=~/.jmeter-mcp
 ```
 
 ### 💻 MCP Usage
@@ -74,11 +79,27 @@ Run JMeter test /path/to/test.jmx
 - 🖥️ `execute_jmeter_test`: Launches JMeter in GUI mode, but doesn't execute test as per the JMeter design
 - 🚀 `execute_jmeter_test_non_gui`: Execute a JMeter test in non-GUI mode (default mode for better performance)
 
+#### Background Run Management Tools
+- ▶️ `start_jmeter_test`: Start a JMeter test in the background and return a `run_id` for polling
+- 📡 `get_test_status`: Get the status and live metrics (sample count, error rate, avg/p95 response time, active threads) of a background run
+- 🛑 `stop_jmeter_test`: Stop a background JMeter run (gracefully via JMeter's UDP shutdown listener, escalating to process termination if needed)
+- 📜 `get_test_output`: Tail a background run's stdout/stderr logs
+- 📋 `list_test_runs`: List recent background JMeter runs
+
 #### Test Results Analysis Tools
 - 📊 `analyze_jmeter_results`: Analyze JMeter test results and provide a summary of key metrics and insights
 - 🔍 `identify_performance_bottlenecks`: Identify performance bottlenecks in JMeter test results
 - 💡 `get_performance_insights`: Get insights and recommendations for improving performance
 - 📈 `generate_visualization`: Generate visualizations of JMeter test results
+
+#### Fiddler `.saz` Authoring & JMX Enhancement Tools
+- 🗂️ `inspect_saz_archive`: Inspect a Fiddler `.saz` capture (hosts, status codes, smart static-asset filtering, and Transaction Controller groups from Fiddler Comments)
+- 🔗 `find_saz_correlations`: Detect dynamic tokens/IDs (CSRF inputs, JSON tokens, redirect params) flowing from responses into downstream requests
+- 🛠️ `convert_saz_to_jmx`: Generate a JMeter 5.6 `.jmx` test plan from a `.saz` archive, grouping highlighted Fiddler Comments into `<TransactionController>` blocks
+- 🔎 `inspect_jmx_plan`: Inspect an existing `.jmx` script's variables, managers, Transaction Controllers, samplers, and extractors
+- ✨ `enhance_jmx_with_saz`: Enhance an existing `.jmx` script from a `.saz` capture (auto-correlations, header/payload sync, `CookieManager`/`CacheManager`, think-time timers, status assertions, and `${host}` parameterization)
+
+> **Workspace Skill Included:** `.agents/skills/fiddler-saz-jmeter/SKILL.md` provides an end-to-end agent workflow for Fiddler `.saz` → `.jmx` authoring, correlation, enhancement, and 1-user smoke validation.
 
 ## 🏗️ MCP Configuration
 
