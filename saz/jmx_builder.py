@@ -156,18 +156,46 @@ def _build_status_assertion(expected_code: int) -> ET.Element:
     return ra
 
 
-def _build_constant_timer(delay_ms: int, name: str = "Think Time") -> ET.Element:
-    ct = ET.Element(
-        "ConstantTimer",
+def _build_flow_control_pause() -> ET.Element:
+    action = ET.Element(
+        "TestAction",
         {
-            "guiclass": "ConstantTimerGui",
-            "testclass": "ConstantTimer",
-            "testname": name,
+            "guiclass": "TestActionGui",
+            "testclass": "TestAction",
+            "testname": "Think Time (random 3000-5000ms)",
             "enabled": "true",
         },
     )
-    _sub_prop(ct, "stringProp", "ConstantTimer.delay", str(delay_ms))
-    return ct
+    _sub_prop(action, "intProp", "ActionProcessor.action", "1")
+    _sub_prop(action, "intProp", "ActionProcessor.target", "0")
+    _sub_prop(action, "stringProp", "ActionProcessor.duration", "${__Random(3000,5000)}")
+    return action
+
+
+def _add_flow_control_pause_before(parent_ht: ET.Element, transaction: ET.Element) -> bool:
+    children = list(parent_ht)
+    tx_index = children.index(transaction)
+    if tx_index >= 2:
+        previous = children[tx_index - 2]
+        if (
+            previous.tag == "TestAction"
+            and previous.attrib.get("testname") == "Think Time (random 3000-5000ms)"
+        ):
+            return False
+
+    parent_ht.insert(tx_index, _build_flow_control_pause())
+    parent_ht.insert(tx_index + 1, ET.Element("hashTree"))
+    return True
+
+
+def _remove_generated_think_timers(sampler_ht: ET.Element) -> None:
+    for child, _ in list(_iter_hashtree_pairs(sampler_ht)):
+        if child.tag != "ConstantTimer" or not child.attrib.get("testname", "").startswith("Think Time ("):
+            continue
+        child_index = list(sampler_ht).index(child)
+        sampler_ht.remove(child)
+        if child_index < len(sampler_ht) and sampler_ht[child_index].tag == "hashTree":
+            sampler_ht.remove(sampler_ht[child_index])
 
 
 def _build_http_sampler(
@@ -473,9 +501,13 @@ def build_jmx_from_saz(
     tg_ht = _add_with_hashtree(tp_ht, tg)
 
     # Transaction Controllers per Fiddler Comment Group
-    think_timers_added = 0
+    think_actions_added = 0
     assertions_added = 0
     for grp in groups:
+        if include_think_times and grp.think_time_before_ms > 0:
+            _add_with_hashtree(tg_ht, _build_flow_control_pause())
+            think_actions_added += 1
+
         tc = ET.Element(
             "TransactionController",
             {
@@ -498,14 +530,6 @@ def build_jmx_from_saz(
                 replacements=replacements_by_target.get(sess.session_id, []),
             )
             sampler_ht = _add_with_hashtree(tc_ht, sampler_el)
-
-            # Attach inter-transaction think time on first request of group (excluded from Transaction elapsed via includeTimers=false)
-            if include_think_times and s_idx == 0 and grp.think_time_before_ms > 0:
-                _add_with_hashtree(
-                    sampler_ht,
-                    _build_constant_timer(grp.think_time_before_ms, f"Think Time ({grp.think_time_before_ms}ms)"),
-                )
-                think_timers_added += 1
 
             if hm_el is not None:
                 _add_with_hashtree(sampler_ht, hm_el)
@@ -537,7 +561,8 @@ def build_jmx_from_saz(
             }
             for c in correlations
         ],
-        "think_timers_added": think_timers_added,
+        "think_actions_added": think_actions_added,
+        "think_timers_added": think_actions_added,
         "assertions_added": assertions_added,
         "static_assets_skipped": stats["static_assets_skipped"],
         "static_assets_kept": stats["static_assets_kept"],
@@ -767,6 +792,7 @@ def enhance_jmx_from_saz(
         "extractors_injected": [],
         "correlations_parameterized": 0,
         "assertions_added": 0,
+        "think_actions_added": 0,
         "think_timers_added": 0,
         "transactions_appended": [],
     }
@@ -810,6 +836,7 @@ def enhance_jmx_from_saz(
     # Locate primary ThreadGroup hashTree and collect all existing samplers & TransactionControllers
     primary_tg_ht: Optional[ET.Element] = None
     existing_tx_by_name: Dict[str, Tuple[ET.Element, ET.Element]] = {}
+    existing_tx_parent_by_name: Dict[str, ET.Element] = {}
     all_jmx_samplers: List[Tuple[Optional[str], ET.Element, ET.Element]] = []
 
     def _collect(ht: Optional[ET.Element], tx_name: Optional[str] = None) -> None:
@@ -819,6 +846,7 @@ def enhance_jmx_from_saz(
             if node.tag == "TransactionController" and child_ht is not None:
                 tname = node.attrib.get("testname", "")
                 existing_tx_by_name[tname] = (node, child_ht)
+                existing_tx_parent_by_name[tname] = ht
                 _collect(child_ht, tname)
             elif node.tag == "HTTPSamplerProxy":
                 if child_ht is None:
@@ -868,7 +896,18 @@ def enhance_jmx_from_saz(
 
     # 3. Sync headers/payloads, parameterize host, add assertions, and inject extractors on matched samplers
     for grp in groups:
-        for s_pos, sess in enumerate(grp.sessions):
+        if add_think_times and grp.think_time_before_ms > 0:
+            first_match = matched_sampler_by_session.get(grp.sessions[0].session_id) if grp.sessions else None
+            if first_match is not None:
+                _remove_generated_think_timers(first_match[1])
+            tx_entry = existing_tx_by_name.get(grp.name)
+            tx_parent = existing_tx_parent_by_name.get(grp.name)
+            if tx_entry is not None and tx_parent is not None:
+                if _add_flow_control_pause_before(tx_parent, tx_entry[0]):
+                    changes["think_actions_added"] += 1
+                    changes["think_timers_added"] += 1
+
+        for sess in grp.sessions:
             match = matched_sampler_by_session.get(sess.session_id)
             if match is None:
                 continue
@@ -931,16 +970,6 @@ def enhance_jmx_from_saz(
                     _add_with_hashtree(s_ht, _build_status_assertion(sess.status_code))
                     changes["assertions_added"] += 1
 
-            # Add inter-transaction think time if missing on first sampler of transaction
-            if add_think_times and s_pos == 0 and grp.think_time_before_ms > 0:
-                has_timer = any("Timer" in c.tag for c, _ in _iter_hashtree_pairs(s_ht))
-                if not has_timer:
-                    _add_with_hashtree(
-                        s_ht,
-                        _build_constant_timer(grp.think_time_before_ms, f"Think Time ({grp.think_time_before_ms}ms)"),
-                    )
-                    changes["think_timers_added"] += 1
-
     # Also parameterize hardcoded primary_host on any remaining unmatched samplers
     if parameterize_host and primary_host:
         for _, s_el, _ in all_jmx_samplers:
@@ -968,9 +997,13 @@ def enhance_jmx_from_saz(
             )
             _sub_prop(tc, "boolProp", "TransactionController.includeTimers", "false")
             _sub_prop(tc, "boolProp", "TransactionController.parent", "true")
+            if add_think_times and grp.think_time_before_ms > 0:
+                _add_with_hashtree(primary_tg_ht, _build_flow_control_pause())
+                changes["think_actions_added"] += 1
+                changes["think_timers_added"] += 1
             tc_ht = _add_with_hashtree(primary_tg_ht, tc)
 
-            for s_pos, sess in enumerate(grp.sessions):
+            for sess in grp.sessions:
                 s_el, hm_el = _build_http_sampler(
                     sess,
                     primary_host="" if not parameterize_host else primary_host,
@@ -981,12 +1014,6 @@ def enhance_jmx_from_saz(
                 if parameterize_host and sess.host == primary_host:
                     _set_or_create_prop(s_el, "stringProp", "HTTPSampler.domain", "${__P(host,${host})}")
                 s_ht = _add_with_hashtree(tc_ht, s_el)
-                if add_think_times and s_pos == 0 and grp.think_time_before_ms > 0:
-                    _add_with_hashtree(
-                        s_ht,
-                        _build_constant_timer(grp.think_time_before_ms, f"Think Time ({grp.think_time_before_ms}ms)"),
-                    )
-                    changes["think_timers_added"] += 1
                 if hm_el is not None:
                     _add_with_hashtree(s_ht, hm_el)
                 for cand in extractors_by_source.get(sess.session_id, []):

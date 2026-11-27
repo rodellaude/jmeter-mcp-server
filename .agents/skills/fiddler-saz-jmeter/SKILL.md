@@ -26,8 +26,8 @@ Use the deterministic MCP tools in `jmeter-mcp-server` (`inspect_saz_archive`, `
      - Top-level browser navigations (`Sec-Fetch-Dest: document`)
      - Downloadable business documents (`.pdf`, `.csv`, `.xlsx`, `.docx`, `.zip`)
      - Any comment group where a static file was the *only* request highlighted by the tester
-3. **Timers Never Inflate Transaction Elapsed Time**:
-   - Every generated `<TransactionController>` sets `includeTimers=false` and `parent=true`, and inter-transaction think-time `<ConstantTimer>` elements are attached to the first child sampler so step pacing is realistic without distorting transaction response times.
+3. **Pauses Never Inflate Transaction Elapsed Time**:
+   - Every generated `<TransactionController>` sets `includeTimers=false` and `parent=true`. A standalone Flow Control Action pause (random 3,000-5,000 ms) is placed between transactions when the capture records a gap, keeping think time out of transaction response-time samples.
 
 ---
 
@@ -59,7 +59,7 @@ Use the deterministic MCP tools in `jmeter-mcp-server` (`inspect_saz_archive`, `
      - Syncs updated headers, query params, and POST/JSON bodies on matching samplers
      - Injects `JSONPostProcessor` / `BoundaryExtractor` / `RegexExtractor` on source samplers and replaces hardcoded token values with `${corr_*}`
      - Parameterizes hardcoded hostnames to `${__P(host,${host})}`
-     - Adds missing HTTP status `ResponseAssertion`s and inter-transaction think-time timers
+     - Adds missing HTTP status `ResponseAssertion`s and randomized 3-5 second Flow Control Action pauses between transactions with recorded gaps
      - Appends any newly recorded Fiddler-commented `TransactionController`s
 3. **Review Edge Cases & Smoke Test**:
    - Consult [jmx_enhancement_guide.md](./references/jmx_enhancement_guide.md) when manual fine-tuning is needed (e.g., multi-value correlations, custom content assertions, or CSV data parameterization).

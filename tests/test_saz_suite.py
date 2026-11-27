@@ -59,6 +59,19 @@ def build_synthetic_saz(saz_path: Path, entries: List[Tuple[str, bytes, bytes, b
     return saz_path
 
 
+def _jmx_child_pairs(hash_tree: ET.Element) -> List[Tuple[ET.Element, ET.Element]]:
+    children = list(hash_tree)
+    return list(zip(children[::2], children[1::2]))
+
+
+def _companion_hash_tree(root: ET.Element, element: ET.Element) -> Optional[ET.Element]:
+    for parent_hash_tree in root.iter("hashTree"):
+        for child, companion in _jmx_child_pairs(parent_hash_tree):
+            if child is element:
+                return companion
+    return None
+
+
 def _sample_workflow_entries() -> List[Tuple[str, bytes, bytes, bytes]]:
     """Build a realistic multi-step workflow with CONNECT tunnel, static noise, Set-Cookie static, CSRF + Bearer token + JSON ID."""
     csrf_val = "CfDJ8N_csrfTokenValue_987654321"
@@ -249,6 +262,7 @@ class TestJmxBuilderAndEnhancer(unittest.TestCase):
         self.assertEqual(res["primary_host"], "app.example.org")
         self.assertEqual(res["total_samplers"], 5)
         self.assertEqual(len(res["correlations_applied"]), 3)
+        self.assertEqual(res["think_actions_added"], 2)
         self.assertEqual(res["think_timers_added"], 2)
 
         info = inspect_jmx_plan(out_jmx)
@@ -264,6 +278,25 @@ class TestJmxBuilderAndEnhancer(unittest.TestCase):
             self.assertTrue(tx["parent_sample"])
             self.assertFalse(tx["include_timers"])
 
+        root = ET.parse(out_jmx).getroot()
+        actions = root.findall(".//TestAction")
+        self.assertEqual(len(actions), 2)
+        for action in actions:
+            self.assertEqual(action.find("intProp[@name='ActionProcessor.action']").text, "1")
+            self.assertEqual(action.find("intProp[@name='ActionProcessor.target']").text, "0")
+            self.assertEqual(
+                action.find("stringProp[@name='ActionProcessor.duration']").text,
+                "${__Random(3000,5000)}",
+            )
+        self.assertEqual(root.findall(".//ConstantTimer"), [])
+
+        thread_group = root.find(".//ThreadGroup")
+        thread_group_hash_tree = _companion_hash_tree(root, thread_group)
+        self.assertEqual(
+            [node.tag for node, _ in _jmx_child_pairs(thread_group_hash_tree)],
+            ["TransactionController", "TestAction", "TransactionController", "TestAction", "TransactionController"],
+        )
+
         xml_text = out_jmx.read_text(encoding="utf-8")
         # Verify raw secret tokens were replaced by JMeter ${corr_*} variables!
         self.assertNotIn("CfDJ8N_csrfTokenValue_987654321", xml_text)
@@ -273,6 +306,13 @@ class TestJmxBuilderAndEnhancer(unittest.TestCase):
         self.assertIn("Bearer ${corr_accessToken}", xml_text)
         self.assertIn("/api/orders/${corr_orderId}?mode=fast", xml_text)
         self.assertIn("Asserion.test_strings", xml_text)
+
+    def test_build_jmx_can_disable_think_time_actions(self):
+        out_jmx = self.d / "no_think_time.jmx"
+        build_jmx_from_saz(self.saz_path, out_jmx, include_think_times=False)
+        root = ET.parse(out_jmx).getroot()
+        self.assertEqual(root.findall(".//TestAction"), [])
+        self.assertEqual(root.findall(".//ConstantTimer"), [])
 
     def test_enhance_existing_jmx_from_saz(self):
         # Build a bare-bones JMX missing CookieManager, CacheManager, correlations, assertions, and UJ01_03
@@ -319,7 +359,12 @@ class TestJmxBuilderAndEnhancer(unittest.TestCase):
             <stringProp name="HTTPSampler.path">/login</stringProp>
             <stringProp name="HTTPSampler.method">POST</stringProp>
           </HTTPSamplerProxy>
-          <hashTree/>
+          <hashTree>
+            <ConstantTimer guiclass="ConstantTimerGui" testclass="ConstantTimer" testname="Think Time (3200ms)" enabled="true">
+              <stringProp name="ConstantTimer.delay">3200</stringProp>
+            </ConstantTimer>
+            <hashTree/>
+          </hashTree>
         </hashTree>
       </hashTree>
     </hashTree>
@@ -337,12 +382,27 @@ class TestJmxBuilderAndEnhancer(unittest.TestCase):
         self.assertIn("corr_accessToken", res["extractors_injected"])
         self.assertIn("UJ01_03_SearchOrder", res["transactions_appended"])
         self.assertGreaterEqual(res["assertions_added"], 2)
-        self.assertGreaterEqual(res["think_timers_added"], 1)
+        self.assertEqual(res["think_actions_added"], 2)
+        self.assertEqual(res["think_timers_added"], 2)
 
         info = inspect_jmx_plan(enhanced_jmx)
         self.assertTrue(info["has_cookie_manager"])
         self.assertTrue(info["has_cache_manager"])
         self.assertEqual(len(info["transactions"]), 3)
+        root = ET.parse(enhanced_jmx).getroot()
+        self.assertEqual(len(root.findall(".//TestAction")), 2)
+        self.assertEqual(root.findall(".//ConstantTimer"), [])
+        thread_group = root.find(".//ThreadGroup")
+        thread_group_hash_tree = _companion_hash_tree(root, thread_group)
+        self.assertEqual(
+            [node.tag for node, _ in _jmx_child_pairs(thread_group_hash_tree)],
+            ["TransactionController", "TestAction", "TransactionController", "TestAction", "TransactionController"],
+        )
+
+        repeated_jmx = self.d / "bare_enhanced_again.jmx"
+        repeated_res = enhance_jmx_from_saz(enhanced_jmx, self.saz_path, output_jmx=repeated_jmx)
+        self.assertEqual(repeated_res["think_actions_added"], 0)
+        self.assertEqual(len(ET.parse(repeated_jmx).getroot().findall(".//TestAction")), 2)
 
 
 class TestMcpSazToolsAndLiveJmeterSmoke(unittest.IsolatedAsyncioTestCase):

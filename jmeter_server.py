@@ -864,7 +864,7 @@ async def convert_saz_to_jmx(
         grouping_mode: 'tagged_only' (default), 'carry_forward', or 'single_transaction'
         include_uncommented: Keep uncommented sessions under 'Ungrouped' (default: False)
         auto_correlate: Automatically inject extractors and ${corr_*} variables for detected tokens (default: True)
-        include_think_times: Add ConstantTimer inter-transaction think times from SAZ timestamps (default: True)
+        include_think_times: Add randomized 3-5s Flow Control Action pauses between transactions with recorded gaps (default: True)
         include_assertions: Add HTTP status ResponseAssertions on samplers (default: True)
     """
     try:
@@ -886,14 +886,14 @@ async def convert_saz_to_jmx(
             f"- Transaction Controllers: {len(res['transactions_created'])}",
             f"- Total HTTP Samplers: {res['total_samplers']}",
             f"- Auto-correlations applied: {len(res['correlations_applied'])}",
-            f"- Think-time timers added: {res['think_timers_added']}",
+            f"- Flow Control Action pauses added: {res['think_actions_added']} (random 3-5 seconds)",
             f"- Status assertions added: {res['assertions_added']}",
             f"- Static assets skipped: {res['static_assets_skipped']} (kept required static: {res['static_assets_kept']})",
         ]
         if res["transactions_created"]:
             lines.append("\nTransactions:")
             for tx in res["transactions_created"]:
-                lines.append(f"- {tx['name']}: {tx['samplers']} sampler(s) (think_before={tx['think_time_before_ms']}ms)")
+                lines.append(f"- {tx['name']}: {tx['samplers']} sampler(s) (recorded_gap={tx['think_time_before_ms']}ms)")
         if res["correlations_applied"]:
             lines.append("\nApplied Correlations:")
             for c in res["correlations_applied"]:
@@ -957,7 +957,7 @@ async def enhance_jmx_with_saz(
     add_status_assertions: bool = True,
     parameterize_host: bool = True,
 ) -> str:
-    """Enhance an existing JMeter .jmx script using a Fiddler .saz capture (correlations, headers/payloads, managers, timers, assertions).
+    """Enhance an existing JMeter .jmx script using a Fiddler .saz capture (correlations, headers/payloads, managers, pauses, assertions).
 
     Args:
         jmx_file: Path to the existing .jmx file to enhance
@@ -970,7 +970,7 @@ async def enhance_jmx_with_saz(
         sync_headers_and_payloads: Refresh matching samplers' headers, query params, and POST bodies (default: True)
         add_missing_transactions: Append newly commented SAZ Transaction Controllers missing from JMX (default: True)
         ensure_cookie_and_cache_managers: Add HTTP Cookie Manager and HTTP Cache Manager if missing (default: True)
-        add_think_times: Add inter-transaction ConstantTimers from SAZ timestamps (default: True)
+        add_think_times: Add randomized 3-5s Flow Control Action pauses between transactions with recorded gaps (default: True)
         add_status_assertions: Add HTTP status ResponseAssertions where missing (default: True)
         parameterize_host: Replace hardcoded primary hostname with ${__P(host,${host})} (default: True)
     """
@@ -998,7 +998,7 @@ async def enhance_jmx_with_saz(
             f"- Correlation replacements made: {res['correlations_parameterized']}",
             f"- Hardcoded host parameterized count: {res['host_parameterized_count']}",
             f"- Status assertions added: {res['assertions_added']}",
-            f"- Think-time timers added: {res['think_timers_added']}",
+            f"- Flow Control Action pauses added: {res['think_actions_added']} (random 3-5 seconds)",
             f"- New Transaction Controllers appended: {', '.join(res['transactions_appended']) or 'None'}",
         ]
         return "\n".join(lines)

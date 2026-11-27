@@ -31,7 +31,19 @@ This is a Model Context Protocol (MCP) server that allows executing JMeter tests
 
 ### Local Installation
 
-1. Install [`uv`](https://github.com/astral-sh/uv):
+1. Install [`uv`](https://github.com/astral-sh/uv). On Windows, run this in PowerShell:
+
+   ```powershell
+   powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+   ```
+
+   Verify the installation with `uv --version`. If PowerShell cannot find `uv`, open a new
+   terminal (or restart VS Code) so it picks up the updated `PATH`. To update the current
+   PowerShell session without restarting, run:
+
+   ```powershell
+   $env:Path += ";$env:USERPROFILE\.local\bin"
+   ```
 
 2. Ensure JMeter is installed on your system and accessible via the command line.
 
@@ -95,31 +107,38 @@ Run JMeter test /path/to/test.jmx
 #### Fiddler `.saz` Authoring & JMX Enhancement Tools
 - 🗂️ `inspect_saz_archive`: Inspect a Fiddler `.saz` capture (hosts, status codes, smart static-asset filtering, and Transaction Controller groups from Fiddler Comments)
 - 🔗 `find_saz_correlations`: Detect dynamic tokens/IDs (CSRF inputs, JSON tokens, redirect params) flowing from responses into downstream requests
-- 🛠️ `convert_saz_to_jmx`: Generate a JMeter 5.6 `.jmx` test plan from a `.saz` archive, grouping highlighted Fiddler Comments into `<TransactionController>` blocks
+- 🛠️ `convert_saz_to_jmx`: Generate a JMeter 5.6 `.jmx` test plan from a `.saz` archive, grouping highlighted Fiddler Comments into `<TransactionController>` blocks with randomized 3-5 second Flow Control Action pauses between transactions
 - 🔎 `inspect_jmx_plan`: Inspect an existing `.jmx` script's variables, managers, Transaction Controllers, samplers, and extractors
-- ✨ `enhance_jmx_with_saz`: Enhance an existing `.jmx` script from a `.saz` capture (auto-correlations, header/payload sync, `CookieManager`/`CacheManager`, think-time timers, status assertions, and `${host}` parameterization)
+- ✨ `enhance_jmx_with_saz`: Enhance an existing `.jmx` script from a `.saz` capture (auto-correlations, header/payload sync, `CookieManager`/`CacheManager`, randomized 3-5 second Flow Control Action pauses between transactions, status assertions, and `${host}` parameterization)
 
 > **Workspace Skill Included:** `.agents/skills/fiddler-saz-jmeter/SKILL.md` provides an end-to-end agent workflow for Fiddler `.saz` → `.jmx` authoring, correlation, enhancement, and 1-user smoke validation.
 
-## 🏗️ MCP Configuration
+## 🏗️ VS Code MCP Configuration
 
-Add the following configuration to your MCP client config:
+To connect from VS Code, create `.vscode/mcp.json` in the workspace root with:
 
 ```json
 {
-    "mcpServers": {
-      "jmeter": {
-        "command": "/path/to/uv",
-        "args": [
-          "--directory",
-          "/path/to/jmeter-mcp-server",
-          "run",
-          "jmeter_server.py"
-        ]
-      }
+  "servers": {
+    "jmeter": {
+      "type": "stdio",
+      "command": "uv",
+      "args": [
+        "--directory",
+        "${workspaceFolder}",
+        "run",
+        "jmeter_server.py"
+      ],
+      "cwd": "${workspaceFolder}"
     }
+  }
 }
 ```
+
+If VS Code cannot find `uv`, restart VS Code after installing it or set `command` to the
+full path of `uv.exe` (for example, `C:\\Users\\<username>\\.local\\bin\\uv.exe` on Windows).
+The server loads `.env` from the workspace. `.vscode/` is gitignored, so this configuration
+is local to your checkout.
 
 ## ✨ Use Cases
 
